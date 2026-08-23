@@ -9,6 +9,7 @@ A premium, autonomous OpenClaw skill written in Python that batch-downloads file
 - **MediaFire Downloader**: Locates and triggers downloads on MediaFire pages using a dynamic and robust set of fallback selectors, with built-in 15-second rendering auto-waiting.
 - **Advanced Stealth**: Emulates real user behaviors and strips away automation traces (like `navigator.webdriver`).
 - **Batch Processing**: Supports downloading multiple links passed as command line arguments or importing them in bulk from a `.txt` file.
+- **Concurrent Downloads**: Downloads several files in parallel (2 at a time by default, tunable with `-j`), each with its own progress bar.
 - **Resilient Downloads**: Every request is retried with exponential backoff, and interrupted transfers resume from the exact byte they stopped at via HTTP Range requests - a dropped connection costs seconds, not the whole file.
 - **Verified Transfers**: Completed downloads are checked against the size the server advertised, so a truncated file is reported as a failure instead of a success.
 - **Timeouts & Debugging**: Generous interactive timeouts and full debugging screenshot generation on error.
@@ -67,8 +68,34 @@ The downloader is extremely flexible and can be customized with various argument
 - `-f`, `--file`: Path to a text file containing one URL per line.
 - `-o`, `--output`: Target folder for downloaded files (defaults to `downloads`).
 - `--headful`: Run in visible browser mode (essential when running in interactive sessions to allow Cloudflare passive checks or manual clicks to clear).
+- `-j`, `--jobs`: Number of files to download in parallel (default: `2`; use `1` for sequential downloads).
 - `--retries`: Number of retries after a network failure, per request (default: `5`; use `0` to disable retrying).
 - `--retry-delay`: Initial backoff in seconds, doubled after each consecutive failure and capped at 60s (default: `2.0`).
+
+---
+
+## ⚡ Concurrent Downloads
+
+Files are downloaded by a pool of worker threads - **2 at a time by default**:
+
+```bash
+python mediafire-downloader/downloader.py -f urls.txt          # 2 in parallel (default)
+python mediafire-downloader/downloader.py -f urls.txt -j 4     # 4 in parallel
+python mediafire-downloader/downloader.py -f urls.txt -j 1     # sequential
+```
+
+- **One progress bar per worker.** Each in-flight download owns a terminal row, and log messages are
+  written through `tqdm.write()` so they never shred the bars. Every line is tagged with its file's
+  position, e.g. `[3/10]`.
+- **A browser per worker.** Each worker drives its own Playwright instance and Chromium browser, so
+  raise `-j` with an eye on memory - each parallel slot costs a browser. Values above ~4 also risk
+  MediaFire rate-limiting.
+- **Independent failures.** One file failing does not disturb the others; the summary lists failures in
+  the original input order regardless of the order they finished in.
+- **Name collisions are handled.** Two files downloading at the same time under the same name (MediaFire
+  allows duplicates across sub-folders) get a ` (2)` suffix instead of fighting over one `.part` file.
+- **Ctrl-C** sets a shutdown flag: in-flight downloads stop retrying and their `.part` files are kept, so
+  re-running the same command resumes them.
 
 ---
 
@@ -108,14 +135,20 @@ Create a `urls.txt` file (one URL per line, lines starting with `#` are ignored)
 python mediafire-downloader/downloader.py -f urls.txt --headful
 ```
 
-### 3. Downloading over an unreliable connection
+### 3. Faster batch downloads
+Run four downloads at once:
+```bash
+python mediafire-downloader/downloader.py -f urls.txt -j 4
+```
+
+### 4. Downloading over an unreliable connection
 Increase the retry budget and start with a longer backoff:
 ```bash
 python mediafire-downloader/downloader.py -f urls.txt --retries 10 --retry-delay 5
 ```
 An interrupted run can simply be repeated - existing `.part` files resume automatically.
 
-### 4. Custom Output Directory
+### 5. Custom Output Directory
 Save downloads to a specific target folder:
 ```bash
 python mediafire-downloader/downloader.py "https://www.mediafire.com/file/xxxxx/example.zip" -o "C:\MyDownloads"
