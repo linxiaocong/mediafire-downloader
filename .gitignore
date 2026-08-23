@@ -1,0 +1,6 @@
+__pycache__/
+*.py[cod]
+
+# Downloads and partial transfers
+downloads/
+*.part
