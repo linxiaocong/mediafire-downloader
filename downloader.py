@@ -5,6 +5,8 @@ Downloads individual files and entire folders from MediaFire.
 Uses Playwright to extract direct download links and requests+tqdm for
 streaming downloads with progress indicators.
 
+Files are downloaded concurrently by a pool of worker threads (2 by default).
+
 Network resilience:
   * All HTTP requests are retried with exponential backoff.
   * File downloads are written to a ``.part`` file and resumed with HTTP
@@ -18,8 +20,11 @@ import os
 import sys
 import re
 import time
+import queue
+import threading
 import argparse
 import requests
+from concurrent.futures import ThreadPoolExecutor
 from urllib.parse import unquote
 from playwright.sync_api import sync_playwright, TimeoutError as PlaywrightTimeoutError
 from tqdm import tqdm
@@ -37,9 +42,111 @@ READ_TIMEOUT = 60            # seconds of silence before a read is abandoned
 CHUNK_SIZE = 8192            # bytes per streamed chunk
 RETRY_STATUS = (408, 429, 500, 502, 503, 504)
 
+DEFAULT_CONCURRENCY = 2      # files downloaded in parallel
+
 
 class FolderEnumerationError(Exception):
     """Raised when a folder listing could not be fetched completely."""
+
+
+# ---------------------------------------------------------------------------
+# Concurrency helpers
+# ---------------------------------------------------------------------------
+
+_print_lock = threading.Lock()
+_shutdown = threading.Event()
+
+
+def log(message):
+    """
+    Thread-safe console output.
+
+    tqdm.write() moves the cursor around any live progress bars, so worker
+    messages never shred the bars of the downloads running alongside them.
+    """
+    with _print_lock:
+        tqdm.write(str(message))
+
+
+# --- Per-thread HTTP sessions ---------------------------------------------
+# requests.Session is not guaranteed thread-safe, so each worker thread gets
+# its own.  They are registered so main() can close them all on exit.
+
+_thread_local = threading.local()
+_sessions = []
+_sessions_lock = threading.Lock()
+
+
+def get_session():
+    """Return this thread's HTTP session, creating it on first use."""
+    session = getattr(_thread_local, "session", None)
+    if session is None:
+        session = make_session()
+        _thread_local.session = session
+        with _sessions_lock:
+            _sessions.append(session)
+    return session
+
+
+def close_all_sessions():
+    """Close every session handed out by get_session()."""
+    with _sessions_lock:
+        pending, _sessions[:] = list(_sessions), []
+    for session in pending:
+        try:
+            session.close()
+        except Exception:
+            pass
+
+
+# --- In-flight output path reservation -------------------------------------
+# Two MediaFire files can carry the same name (e.g. in different sub-folders).
+# Downloading both at once would have the workers writing the same '.part'
+# file, so concurrent claims on a path are disambiguated with a ' (n)' suffix.
+
+_reserved_paths = set()
+_reserve_lock = threading.Lock()
+
+
+def reserve_path(filepath):
+    """
+    Claim *filepath* for the calling worker, returning the path actually
+    reserved.  Only collisions with downloads that are in flight right now are
+    renamed; a path that merely exists on disk is still overwritten, as before.
+    """
+    base, ext = os.path.splitext(filepath)
+    with _reserve_lock:
+        candidate = filepath
+        counter = 2
+        while candidate in _reserved_paths:
+            candidate = f"{base} ({counter}){ext}"
+            counter += 1
+        _reserved_paths.add(candidate)
+        return candidate
+
+
+def release_path(filepath):
+    """Release a claim made by reserve_path()."""
+    with _reserve_lock:
+        _reserved_paths.discard(filepath)
+
+
+class SlotPool:
+    """
+    Hands out the fixed terminal rows that concurrent progress bars draw on,
+    so two workers never render onto the same line.
+    """
+
+    def __init__(self, size):
+        self._free = queue.Queue()
+        for slot in range(size):
+            self._free.put(slot)
+
+    def acquire(self):
+        return self._free.get()
+
+    def release(self, slot):
+        self._free.put(slot)
 
 
 def backoff_delay(attempt, base):
@@ -93,7 +200,7 @@ def request_with_retry(session, url, *, params=None, max_retries=DEFAULT_MAX_RET
             if attempt > max_retries:
                 break
             delay = backoff_delay(attempt, retry_delay)
-            print(f"[!] {label} failed ({e}); retrying in {delay:.1f}s "
+            log(f"[!] {label} failed ({e}); retrying in {delay:.1f}s "
                   f"(attempt {attempt}/{max_retries})")
             time.sleep(delay)
 
@@ -213,7 +320,7 @@ def get_folder_file_links(folder_key, folder_name="root", session=None,
             sub_key = sub.get("folderkey", "")
             sub_name = sub.get("name", "subfolder")
             if sub_key:
-                print(f"[*]   Scanning sub-folder: {sub_name}")
+                log(f"[*]   Scanning sub-folder: {sub_name}")
                 sub_files = get_folder_file_links(
                     sub_key,
                     folder_name=sub_name,
@@ -248,7 +355,7 @@ def expand_folder_urls(urls, session=None, max_retries=DEFAULT_MAX_RETRIES,
         if is_folder_url(url):
             folder_key = extract_folder_key(url)
             if not folder_key:
-                print(f"[-] Could not extract folder key from: {url}")
+                log(f"[-] Could not extract folder key from: {url}")
                 errors.append((url, "could not extract folder key"))
                 continue
 
@@ -256,7 +363,7 @@ def expand_folder_urls(urls, session=None, max_retries=DEFAULT_MAX_RETRIES,
             parts = url.rstrip("/").split("/")
             folder_label = unquote(parts[-1]) if len(parts) > 4 else folder_key
 
-            print(f"\n[*] Enumerating folder: {folder_label}")
+            log(f"\n[*] Enumerating folder: {folder_label}")
             try:
                 file_links = get_folder_file_links(
                     folder_key,
@@ -266,16 +373,16 @@ def expand_folder_urls(urls, session=None, max_retries=DEFAULT_MAX_RETRIES,
                     retry_delay=retry_delay,
                 )
             except FolderEnumerationError as e:
-                print(f"[-] Folder enumeration failed: {e}")
-                print(f"[-] Skipping folder '{folder_label}' - its listing is incomplete.")
+                log(f"[-] Folder enumeration failed: {e}")
+                log(f"[-] Skipping folder '{folder_label}' - its listing is incomplete.")
                 errors.append((url, str(e)))
                 continue
 
             if file_links:
-                print(f"[+] Found {len(file_links)} file(s) in folder '{folder_label}'")
+                log(f"[+] Found {len(file_links)} file(s) in folder '{folder_label}'")
                 expanded.extend(file_links)
             else:
-                print(f"[-] No files found in folder '{folder_label}'")
+                log(f"[-] No files found in folder '{folder_label}'")
         else:
             expanded.append(url)
     return expanded, errors
@@ -292,7 +399,8 @@ def _parse_content_range_total(header_value):
 
 
 def download_with_progress(direct_url, filepath, max_retries=DEFAULT_MAX_RETRIES,
-                           retry_delay=DEFAULT_RETRY_DELAY, session=None):
+                           retry_delay=DEFAULT_RETRY_DELAY, session=None,
+                           prefix="", position=0, leave=True):
     """
     Stream-download a file from *direct_url* to *filepath* while displaying
     a tqdm progress bar showing size, speed, and ETA.
@@ -302,18 +410,23 @@ def download_with_progress(direct_url, filepath, max_retries=DEFAULT_MAX_RETRIES
     only the bytes in flight rather than the whole file.  The partial file is
     kept on failure so that a later run can continue from the same offset.
 
+    *position* is the terminal row this download's progress bar draws on, so
+    that concurrent workers do not overwrite each other's bars.
+
     Returns True only when the complete file has been written and its size
     matches the size advertised by the server.
     """
-    own_session = session is None
-    session = session or make_session()
+    session = session or get_session()
 
     part_path = filepath + ".part"
     filename = os.path.basename(filepath)
 
+    def say(message):
+        log(f"{prefix}{message}")
+
     downloaded = os.path.getsize(part_path) if os.path.exists(part_path) else 0
     if downloaded > 0:
-        print(f"[*] Found partial download ({downloaded:,} bytes) - attempting to resume")
+        say(f"[*] Found partial download ({downloaded:,} bytes) - attempting to resume")
 
     expected_total = None
     progress = None
@@ -325,10 +438,14 @@ def download_with_progress(direct_url, filepath, max_retries=DEFAULT_MAX_RETRIES
 
     try:
         while True:
+            if _shutdown.is_set():
+                say("[-] Cancelled.")
+                break
+
             total_attempts += 1
             if total_attempts > max_total_attempts:
-                print(f"\n[-] Giving up: reached the ceiling of {max_total_attempts} "
-                      f"download attempts for this file.")
+                say(f"[-] Giving up: reached the ceiling of {max_total_attempts} "
+                    f"download attempts for this file.")
                 break
 
             headers = {}
@@ -352,7 +469,7 @@ def download_with_progress(direct_url, filepath, max_retries=DEFAULT_MAX_RETRIES
                         if expected_total is not None and downloaded >= expected_total:
                             completed = True
                             break
-                        print("[!] Server rejected the resume range; restarting from the beginning.")
+                        say("[!] Server rejected the resume range; restarting from the beginning.")
                         downloaded = 0
                         if os.path.exists(part_path):
                             os.remove(part_path)
@@ -366,7 +483,7 @@ def download_with_progress(direct_url, filepath, max_retries=DEFAULT_MAX_RETRIES
 
                     if resume_requested and resp.status_code != 206:
                         # Server ignored the Range header and restarted the body.
-                        print("[!] Server ignored the resume request; restarting from the beginning.")
+                        say("[!] Server ignored the resume request; restarting from the beginning.")
                         downloaded = 0
                         mode = "wb"
                     else:
@@ -385,13 +502,15 @@ def download_with_progress(direct_url, filepath, max_retries=DEFAULT_MAX_RETRIES
 
                     if progress is None:
                         progress = tqdm(
-                            desc=filename,
+                            desc=f"{prefix}{filename}" if prefix else filename,
                             total=expected_total if expected_total else None,
                             initial=downloaded,
                             unit="B",
                             unit_scale=True,
                             unit_divisor=1024,
                             ncols=80,
+                            position=position,
+                            leave=leave,
                             bar_format="{l_bar}{bar}| {n_fmt}/{total_fmt} [{rate_fmt}, {elapsed}<{remaining}]",
                         )
                     else:
@@ -428,32 +547,30 @@ def download_with_progress(direct_url, filepath, max_retries=DEFAULT_MAX_RETRIES
                     attempt += 1
 
                 if attempt > max_retries:
-                    print(f"\n[-] Download failed after {max_retries} retries: {e}")
+                    say(f"[-] Download failed after {max_retries} retries: {e}")
                     break
 
                 delay = backoff_delay(attempt, retry_delay)
-                print(f"\n[!] Network error: {e}")
-                print(f"[*] Retrying in {delay:.1f}s (attempt {attempt}/{max_retries}), "
-                      f"resuming at {downloaded:,} bytes")
-                time.sleep(delay)
+                say(f"[!] Network error: {e}")
+                say(f"[*] Retrying in {delay:.1f}s (attempt {attempt}/{max_retries}), "
+                    f"resuming at {downloaded:,} bytes")
+                _shutdown.wait(delay)
     finally:
         if progress is not None:
             progress.close()
-        if own_session:
-            session.close()
 
     if not completed:
         if os.path.exists(part_path):
             if os.path.getsize(part_path) > 0:
-                print(f"[*] Partial file kept for a future resume: {part_path}")
+                say(f"[*] Partial file kept for a future resume: {part_path}")
             else:
                 os.remove(part_path)
         return False
 
     actual_size = os.path.getsize(part_path)
     if expected_total is not None and actual_size != expected_total:
-        print(f"[-] Size mismatch: got {actual_size:,} bytes, expected {expected_total:,}.")
-        print(f"[*] Partial file kept for a future resume: {part_path}")
+        say(f"[-] Size mismatch: got {actual_size:,} bytes, expected {expected_total:,}.")
+        say(f"[*] Partial file kept for a future resume: {part_path}")
         return False
 
     os.replace(part_path, filepath)
@@ -465,18 +582,29 @@ def download_with_progress(direct_url, filepath, max_retries=DEFAULT_MAX_RETRIES
 # ---------------------------------------------------------------------------
 
 def download_file(url, output_dir, headless=True, max_retries=DEFAULT_MAX_RETRIES,
-                  retry_delay=DEFAULT_RETRY_DELAY, session=None):
+                  retry_delay=DEFAULT_RETRY_DELAY, session=None,
+                  prefix="", position=0, leave=True):
     """
     Download a single MediaFire file.
     1. Use Playwright to navigate to the MediaFire page and locate the
        download button / extract the direct download link.
     2. Stream-download the file using requests + tqdm for a progress bar,
        retrying and resuming on network disruption.
+
+    Safe to call from a worker thread: each call drives its own Playwright
+    instance and browser, and uses its thread's own HTTP session.
     """
-    print(f"\n[+] Processing URL: {url}")
+    def say(message):
+        log(f"{prefix}{message}")
+
+    say(f"[+] Processing URL: {url}")
 
     if not is_file_url(url) and not is_folder_url(url):
-        print(f"[-] URL does not appear to be a valid MediaFire file link: {url}")
+        say(f"[-] URL does not appear to be a valid MediaFire file link: {url}")
+        return False
+
+    if _shutdown.is_set():
+        say("[-] Cancelled before start.")
         return False
 
     with sync_playwright() as p:
@@ -500,27 +628,27 @@ def download_file(url, output_dir, headless=True, max_retries=DEFAULT_MAX_RETRIE
         page.set_default_timeout(45000)
 
         try:
-            print(f"[*] Loading MediaFire page: {url}")
+            say(f"[*] Loading MediaFire page: {url}")
             for attempt in range(1, max_retries + 2):
                 try:
                     page.goto(url, wait_until="domcontentloaded")
                     break
                 except Exception as e:
                     if attempt > max_retries:
-                        print(f"[-] Could not load the page after {max_retries} retries: {e}")
+                        say(f"[-] Could not load the page after {max_retries} retries: {e}")
                         return False
                     delay = backoff_delay(attempt, retry_delay)
-                    print(f"[!] Page load failed ({e}); retrying in {delay:.1f}s "
-                          f"(attempt {attempt}/{max_retries})")
-                    time.sleep(delay)
+                    say(f"[!] Page load failed ({e}); retrying in {delay:.1f}s "
+                        f"(attempt {attempt}/{max_retries})")
+                    _shutdown.wait(delay)
 
             page.wait_for_timeout(3000)
 
             title = page.title()
-            print(f"[*] Page title: {title}")
+            say(f"[*] Page title: {title}")
 
             # Wait for the download button to appear
-            print("[*] Waiting for download button to render on page...")
+            say("[*] Waiting for download button to render on page...")
             try:
                 page.wait_for_selector(
                     "a#downloadButton, a.download_link, .downloadButton",
@@ -528,7 +656,7 @@ def download_file(url, output_dir, headless=True, max_retries=DEFAULT_MAX_RETRIE
                     timeout=15000,
                 )
             except Exception:
-                print("[*] Timeout waiting for specific download button. Trying fallback...")
+                say("[*] Timeout waiting for specific download button. Trying fallback...")
 
             # Robust selector strategies for the main MediaFire download button
             selectors = [
@@ -548,7 +676,7 @@ def download_file(url, output_dir, headless=True, max_retries=DEFAULT_MAX_RETRIE
                             item = locator.nth(i)
                             if item.is_visible() and item.is_enabled():
                                 download_btn = item
-                                print(f"[+] Found download element with selector: '{selector}'")
+                                say(f"[+] Found download element with selector: '{selector}'")
                                 break
                     if download_btn:
                         break
@@ -557,7 +685,7 @@ def download_file(url, output_dir, headless=True, max_retries=DEFAULT_MAX_RETRIE
 
             if not download_btn:
                 # Last-resort: scan all <a> tags for anything with "download"
-                print("[-] Specific download button not found. Searching all links...")
+                say("[-] Specific download button not found. Searching all links...")
                 links = page.locator("a")
                 for i in range(links.count()):
                     link = links.nth(i)
@@ -566,14 +694,15 @@ def download_file(url, output_dir, headless=True, max_retries=DEFAULT_MAX_RETRIE
                     if "download" in href.lower() or "download" in text.lower():
                         if link.is_visible():
                             download_btn = link
-                            print(f"[+] Found fallback link: text='{text.strip()}', href='{href}'")
+                            say(f"[+] Found fallback link: text='{text.strip()}', href='{href}'")
                             break
 
             if not download_btn:
-                print("[-] Error: Could not locate the download button on the page.")
-                screenshot_path = os.path.join(output_dir, "error_screenshot.png")
+                say("[-] Error: Could not locate the download button on the page.")
+                screenshot_path = os.path.join(
+                    output_dir, f"error_screenshot_{threading.get_ident()}.png")
                 page.screenshot(path=screenshot_path)
-                print(f"[*] Saved debug screenshot to: {screenshot_path}")
+                say(f"[*] Saved debug screenshot to: {screenshot_path}")
                 return False
 
             download_btn.scroll_into_view_if_needed()
@@ -582,46 +711,132 @@ def download_file(url, output_dir, headless=True, max_retries=DEFAULT_MAX_RETRIE
             # Strategy: Click the button and intercept the Playwright download
             # to get the direct URL, then download via requests for progress.
             # ---------------------------------------------------------------
-            print("[*] Triggering download click...")
+            say("[*] Triggering download click...")
             with page.expect_download(timeout=60000) as download_info:
                 download_btn.click()
 
             download = download_info.value
             direct_url = download.url
             filename = download.suggested_filename
-            filepath = os.path.join(output_dir, filename)
+            filepath = reserve_path(os.path.join(output_dir, filename))
+            reserved = filepath
 
             # Cancel Playwright's own download - we'll use requests instead
             download.cancel()
 
-            print(f"[+] Captured direct download URL for: {filename}")
-            print(f"[*] Downloading with progress bar...")
+            say(f"[+] Captured direct download URL for: {filename}")
 
-            success = download_with_progress(
-                direct_url,
-                filepath,
-                max_retries=max_retries,
-                retry_delay=retry_delay,
-                session=session,
-            )
+            try:
+                success = download_with_progress(
+                    direct_url,
+                    filepath,
+                    max_retries=max_retries,
+                    retry_delay=retry_delay,
+                    session=session,
+                    prefix=prefix,
+                    position=position,
+                    leave=leave,
+                )
+            finally:
+                release_path(reserved)
 
             if success and os.path.exists(filepath) and os.path.getsize(filepath) > 0:
                 size_mb = os.path.getsize(filepath) / (1024 * 1024)
-                print(f"[+] Success! Saved to: {filepath} ({size_mb:.2f} MB)")
+                say(f"[+] Success! Saved to: {filepath} ({size_mb:.2f} MB)")
                 return True
             else:
-                print("[-] Error: Download failed or file is empty.")
+                say("[-] Error: Download failed or file is empty.")
                 return False
 
         except PlaywrightTimeoutError:
-            print("[-] Timeout occurred while waiting for the page or download.")
+            say("[-] Timeout occurred while waiting for the page or download.")
             return False
         except Exception as e:
-            print(f"[-] An unexpected error occurred: {e}")
+            say(f"[-] An unexpected error occurred: {e}")
             return False
         finally:
             context.close()
             browser.close()
+
+
+# ---------------------------------------------------------------------------
+# Concurrent orchestration
+# ---------------------------------------------------------------------------
+
+def _run_download_task(index, total, file_url, output_dir, slots, args, concurrency):
+    """
+    Worker body: download one file, holding a progress-bar row for the
+    duration.  Returns (index, file_url, success).
+    """
+    if _shutdown.is_set():
+        return index, file_url, False
+
+    slot = slots.acquire()
+    try:
+        prefix = f"[{index}/{total}] "
+        success = download_file(
+            file_url,
+            output_dir,
+            headless=not args.headful,
+            max_retries=args.retries,
+            retry_delay=args.retry_delay,
+            prefix=prefix,
+            # With a single worker keep the classic single bar on row 0 and
+            # leave it on screen; with several, each worker owns a row and
+            # clears it so the next file can reuse it.
+            position=slot,
+            leave=(concurrency == 1),
+        )
+        return index, file_url, success
+    except Exception as e:
+        log(f"[{index}/{total}] [-] Unexpected worker error: {e}")
+        return index, file_url, False
+    finally:
+        slots.release(slot)
+
+
+def download_all(file_urls, output_dir, args):
+    """
+    Download every URL in *file_urls* using a pool of worker threads.
+
+    Returns (success_count, failures) with *failures* in input order.
+    """
+    total = len(file_urls)
+    concurrency = max(1, min(args.jobs, total))
+    slots = SlotPool(concurrency)
+    results = {}
+
+    # Shared by every bar so concurrent redraws do not interleave.
+    tqdm.set_lock(threading.RLock())
+
+    try:
+        with ThreadPoolExecutor(max_workers=concurrency) as pool:
+            futures = [
+                pool.submit(_run_download_task, idx, total, url, output_dir,
+                            slots, args, concurrency)
+                for idx, url in enumerate(file_urls, 1)
+            ]
+            try:
+                for future in futures:
+                    idx, url, ok = future.result()
+                    results[idx] = (url, ok)
+            except KeyboardInterrupt:
+                _shutdown.set()
+                log("\n[!] Interrupted - finishing in-flight downloads, "
+                    "partial files are kept for resume.")
+                for future in futures:
+                    future.cancel()
+                raise
+    finally:
+        # Concurrent bars reserve rows below the cursor; step past them so the
+        # summary is not written on top of the last bar.
+        if concurrency > 1:
+            sys.stdout.write("\n" * concurrency)
+            sys.stdout.flush()
+
+    success_count = sum(1 for _, ok in results.values() if ok)
+    failures = [url for idx, (url, ok) in sorted(results.items()) if not ok]
+    return success_count, failures
 
 
 # ---------------------------------------------------------------------------
@@ -634,6 +849,13 @@ def main():
     parser.add_argument("-f", "--file", help="File containing list of URLs (one per line)")
     parser.add_argument("-o", "--output", default="downloads", help="Output directory (default: 'downloads')")
     parser.add_argument("--headful", action="store_true", help="Run browser in headful (visible) mode")
+    parser.add_argument(
+        "-j",
+        "--jobs",
+        type=int,
+        default=DEFAULT_CONCURRENCY,
+        help=f"Files to download in parallel (default: {DEFAULT_CONCURRENCY}; 1 = sequential)",
+    )
     parser.add_argument(
         "--retries",
         type=int,
@@ -650,10 +872,13 @@ def main():
     args = parser.parse_args()
 
     if args.retries < 0:
-        print("[-] Error: --retries cannot be negative.")
+        log("[-] Error: --retries cannot be negative.")
         sys.exit(1)
     if args.retry_delay < 0:
-        print("[-] Error: --retry-delay cannot be negative.")
+        log("[-] Error: --retry-delay cannot be negative.")
+        sys.exit(1)
+    if args.jobs < 1:
+        log("[-] Error: --jobs must be at least 1.")
         sys.exit(1)
 
     # Collate URLs
@@ -669,19 +894,19 @@ def main():
                     if line_clean and not line_clean.startswith("#"):
                         urls.append(line_clean)
         else:
-            print(f"[-] Error: Specified file not found: {args.file}")
+            log(f"[-] Error: Specified file not found: {args.file}")
             sys.exit(1)
 
     # If no URLs provided, check standard input
     if not urls and not sys.stdin.isatty():
-        print("[*] Reading URLs from standard input...")
+        log("[*] Reading URLs from standard input...")
         for line in sys.stdin:
             line_clean = line.strip()
             if line_clean and not line_clean.startswith("#"):
                 urls.append(line_clean)
 
     if not urls:
-        print("[-] Error: No URLs provided.")
+        log("[-] Error: No URLs provided.")
         parser.print_help()
         sys.exit(1)
 
@@ -689,76 +914,66 @@ def main():
     output_dir = os.path.abspath(args.output)
     os.makedirs(output_dir, exist_ok=True)
 
-    session = make_session()
-
     # Expand folder URLs into individual file URLs
-    print(f"[*] Resolving {len(urls)} input URL(s)...")
-    print(f"[*] Network retries: {args.retries} (initial backoff {args.retry_delay:.1f}s)")
+    log(f"[*] Resolving {len(urls)} input URL(s)...")
+    log(f"[*] Network retries: {args.retries} (initial backoff {args.retry_delay:.1f}s)")
     expanded_urls, enumeration_errors = expand_folder_urls(
         urls,
-        session=session,
+        session=get_session(),
         max_retries=args.retries,
         retry_delay=args.retry_delay,
     )
 
     if not expanded_urls:
-        print("[-] Error: No downloadable file URLs found.")
-        session.close()
+        log("[-] Error: No downloadable file URLs found.")
+        close_all_sessions()
         sys.exit(1)
 
-    print(f"\n[*] Starting download task for {len(expanded_urls)} file(s)")
-    print(f"[*] Output directory: {output_dir}")
+    concurrency = max(1, min(args.jobs, len(expanded_urls)))
+    log(f"\n[*] Starting download task for {len(expanded_urls)} file(s)")
+    log(f"[*] Output directory: {output_dir}")
+    log(f"[*] Parallel downloads: {concurrency}")
 
-    success_count = 0
-    failures = []
-
+    interrupted = False
     try:
-        for idx, file_url in enumerate(expanded_urls, 1):
-            print(f"\n{'='*50}")
-            print(f"  File {idx}/{len(expanded_urls)}")
-            print(f"{'='*50}")
-            success = download_file(
-                file_url,
-                output_dir,
-                headless=not args.headful,
-                max_retries=args.retries,
-                retry_delay=args.retry_delay,
-                session=session,
-            )
-            if success:
-                success_count += 1
-            else:
-                failures.append(file_url)
+        success_count, failures = download_all(expanded_urls, output_dir, args)
+    except KeyboardInterrupt:
+        interrupted = True
+        success_count, failures = 0, list(expanded_urls)
     finally:
-        session.close()
+        close_all_sessions()
 
-    print("\n==============================")
-    print("       DOWNLOAD SUMMARY       ")
-    print("==============================")
-    print(f"Total processed: {len(expanded_urls)}")
-    print(f"Successful:      {success_count}")
-    print(f"Failed:          {len(failures)}")
+    if interrupted:
+        log("\n[-] Aborted by user. Re-run the same command to resume.")
+        sys.exit(1)
+
+    log("\n==============================")
+    log("       DOWNLOAD SUMMARY       ")
+    log("==============================")
+    log(f"Total processed: {len(expanded_urls)}")
+    log(f"Successful:      {success_count}")
+    log(f"Failed:          {len(failures)}")
 
     if enumeration_errors:
-        print(f"Folders skipped: {len(enumeration_errors)}")
-        print("\nFolders that could not be listed:")
+        log(f"Folders skipped: {len(enumeration_errors)}")
+        log("\nFolders that could not be listed:")
         for folder_url, reason in enumeration_errors:
-            print(f" - {folder_url}\n   ({reason})")
+            log(f" - {folder_url}\n   ({reason})")
 
     if failures:
-        print("\nFailed URLs:")
+        log("\nFailed URLs:")
         for fail in failures:
-            print(f" - {fail}")
-        print("\n[*] Partial '.part' files were kept - re-run the same command to resume.")
+            log(f" - {fail}")
+        log("\n[*] Partial '.part' files were kept - re-run the same command to resume.")
 
     if success_count == len(expanded_urls) and not enumeration_errors:
-        print("\n[+] All downloads completed successfully!")
+        log("\n[+] All downloads completed successfully!")
         sys.exit(0)
     elif success_count > 0:
-        print("\n[!] Task completed with some failures.")
+        log("\n[!] Task completed with some failures.")
         sys.exit(2)
     else:
-        print("\n[-] All downloads failed.")
+        log("\n[-] All downloads failed.")
         sys.exit(1)
 
 
