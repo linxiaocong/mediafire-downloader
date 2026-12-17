@@ -2,8 +2,8 @@
 """
 MediaFire Downloader Script
 Downloads individual files and entire folders from MediaFire.
-Uses Playwright to extract direct download links and requests+tqdm for
-streaming downloads with progress indicators.
+Uses Playwright to extract direct download links and a streaming HTTP client
+for downloads with progress indicators.
 
 Files are downloaded concurrently by a pool of worker threads (2 by default).
 
@@ -14,6 +14,8 @@ Network resilience:
     instead of restarting from zero.
   * Downloads are verified against the expected content length, so a
     truncated transfer is reported as a failure rather than a success.
+  * Expired MediaFire direct links (403/410) trigger a fresh link resolve.
+  * Cloudflare challenge pages are detected and waited out; --headful can help.
 """
 
 import os
@@ -25,9 +27,16 @@ import threading
 import argparse
 import requests
 from concurrent.futures import ThreadPoolExecutor
-from urllib.parse import unquote
+from urllib.parse import unquote, urlparse
 from playwright.sync_api import sync_playwright, TimeoutError as PlaywrightTimeoutError
 from tqdm import tqdm
+
+try:
+    from curl_cffi import requests as cffi_requests
+    HAS_CURL_CFFI = True
+except Exception:
+    cffi_requests = None
+    HAS_CURL_CFFI = False
 
 
 # ---------------------------------------------------------------------------
@@ -38,15 +47,30 @@ DEFAULT_MAX_RETRIES = 5      # retries *after* the initial attempt
 DEFAULT_RETRY_DELAY = 2.0    # seconds, doubled on every consecutive failure
 MAX_RETRY_DELAY = 60.0       # cap for the exponential backoff
 CONNECT_TIMEOUT = 15         # seconds to establish a connection
-READ_TIMEOUT = 60            # seconds of silence before a read is abandoned
-CHUNK_SIZE = 8192            # bytes per streamed chunk
+READ_TIMEOUT = 120           # seconds of silence before a read is abandoned
+CHUNK_SIZE = 1024 * 256      # bytes per streamed chunk
 RETRY_STATUS = (408, 429, 500, 502, 503, 504)
 
 DEFAULT_CONCURRENCY = 2      # files downloaded in parallel
+DEFAULT_CF_WAIT = 90         # seconds to wait for Cloudflare challenge to clear
+
+CF_TITLES = {
+    "just a moment...",
+    "just a moment",
+    "请稍候…",
+    "请稍候...",
+    "请稍候",
+    "attention required! | cloudflare",
+    "checking your browser before accessing",
+}
 
 
 class FolderEnumerationError(Exception):
     """Raised when a folder listing could not be fetched completely."""
+
+
+class DirectLinkExpired(Exception):
+    """Raised when the resolved MediaFire direct link has expired."""
 
 
 # ---------------------------------------------------------------------------
@@ -83,6 +107,17 @@ def get_session():
     if session is None:
         session = make_session()
         _thread_local.session = session
+        with _sessions_lock:
+            _sessions.append(session)
+    return session
+
+
+def get_stream_session():
+    """Return this thread's streaming HTTP session (plain requests)."""
+    session = getattr(_thread_local, "stream_session", None)
+    if session is None:
+        session = make_stream_session()
+        _thread_local.stream_session = session
         with _sessions_lock:
             _sessions.append(session)
     return session
@@ -156,19 +191,38 @@ def backoff_delay(attempt, base):
 
 def make_session():
     """
-    Build a requests Session used for connection pooling.
+    Build an HTTP Session used for connection pooling.
 
-    Retries are handled explicitly by the callers rather than by an adapter,
-    so that every attempt can be reported to the user and so that download
-    retries can re-issue a Range request from the correct offset.
+    Prefers curl_cffi with browser impersonation (like ouo-bypasser) to reduce
+    Cloudflare/TLS-fingerprint blocks. Falls back to plain requests.
     """
+    if HAS_CURL_CFFI:
+        session = cffi_requests.Session(impersonate="chrome120")
+    else:
+        session = requests.Session()
+    session.headers.update({
+        "User-Agent": (
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+            "AppleWebKit/537.36 (KHTML, like Gecko) "
+            "Chrome/120.0.0.0 Safari/537.36"
+        ),
+        "Accept": "*/*",
+        "Accept-Language": "en-US,en;q=0.9",
+    })
+    return session
+
+
+def make_stream_session():
+    """Plain requests session for streaming downloads (curl_cffi stream API differs)."""
     session = requests.Session()
     session.headers.update({
         "User-Agent": (
             "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
             "AppleWebKit/537.36 (KHTML, like Gecko) "
             "Chrome/120.0.0.0 Safari/537.36"
-        )
+        ),
+        "Accept": "*/*",
+        "Accept-Language": "en-US,en;q=0.9",
     })
     return session
 
@@ -188,6 +242,7 @@ def request_with_retry(session, url, *, params=None, max_retries=DEFAULT_MAX_RET
                 url,
                 params=params,
                 timeout=(CONNECT_TIMEOUT, READ_TIMEOUT),
+                allow_redirects=True,
             )
             if resp.status_code in RETRY_STATUS:
                 raise requests.exceptions.HTTPError(
@@ -201,10 +256,99 @@ def request_with_retry(session, url, *, params=None, max_retries=DEFAULT_MAX_RET
                 break
             delay = backoff_delay(attempt, retry_delay)
             log(f"[!] {label} failed ({e}); retrying in {delay:.1f}s "
-                  f"(attempt {attempt}/{max_retries})")
+                f"(attempt {attempt}/{max_retries})")
             time.sleep(delay)
 
     raise last_error
+
+
+# ---------------------------------------------------------------------------
+# Helpers
+# ---------------------------------------------------------------------------
+
+def is_cloudflare_title(title):
+    t = (title or "").strip().lower()
+    if not t:
+        return False
+    if t in CF_TITLES:
+        return True
+    return (
+        "just a moment" in t
+        or "checking your browser" in t
+        or ("cloudflare" in t and "attention" in t)
+        or t in ("请稍候", "请稍候…", "请稍候...")
+    )
+
+
+def sanitize_filename(name, fallback="download.bin"):
+    name = (name or "").strip().replace("\n", " ").replace("\r", " ")
+    name = re.sub(r"[\\/:*?\"<>|]+", "_", name)
+    name = re.sub(r"\s+", " ", name).strip()
+    name = name.rstrip(". ")
+    return name or fallback
+
+
+def filename_from_content_disposition(cd):
+    if not cd:
+        return None
+    # RFC 5987: filename*=UTF-8''...
+    m = re.search(r"filename\*\s*=\s*([^;]+)", cd, flags=re.I)
+    if m:
+        val = m.group(1).strip().strip('"')
+        if "''" in val:
+            val = val.split("''", 1)[1]
+        try:
+            return sanitize_filename(unquote(val))
+        except Exception:
+            pass
+    m = re.search(r'filename\s*=\s*"([^"]+)"', cd, flags=re.I)
+    if m:
+        return sanitize_filename(m.group(1))
+    m = re.search(r"filename\s*=\s*([^;]+)", cd, flags=re.I)
+    if m:
+        return sanitize_filename(m.group(1).strip().strip('"'))
+    return None
+
+
+def filename_from_title(title):
+    t = (title or "").strip()
+    if not t or is_cloudflare_title(t):
+        return None
+    # Common MediaFire title forms
+    t = re.sub(r"\s*[-|]\s*MediaFire\s*$", "", t, flags=re.I).strip()
+    t = re.sub(r"^\s*MediaFire\s*[-|]\s*", "", t, flags=re.I).strip()
+    if not t or is_cloudflare_title(t):
+        return None
+    return sanitize_filename(t)
+
+
+def filename_from_url(url):
+    try:
+        name = unquote(urlparse(url).path.rsplit("/", 1)[-1])
+    except Exception:
+        name = ""
+    name = sanitize_filename(name, fallback="")
+    if not name or name.lower() in {"file", "download"}:
+        return None
+    return name
+
+
+def pick_download_filename(response, page_title=None, direct_url=None, fallback="download.bin"):
+    name = filename_from_content_disposition(response.headers.get("Content-Disposition"))
+    if not name:
+        name = filename_from_title(page_title)
+    if not name:
+        name = filename_from_url(getattr(response, "url", "") or direct_url or "")
+    if not name:
+        name = filename_from_url(direct_url or "")
+    if not name:
+        name = sanitize_filename(fallback)
+    # Ensure extension if missing but present in response URL
+    if "." not in os.path.basename(name):
+        resp_name = filename_from_url(getattr(response, "url", "") or "")
+        if resp_name and "." in resp_name:
+            name = name + os.path.splitext(resp_name)[1]
+    return name
 
 
 # ---------------------------------------------------------------------------
@@ -394,30 +538,30 @@ def expand_folder_urls(urls, session=None, max_retries=DEFAULT_MAX_RETRIES,
 
 def _parse_content_range_total(header_value):
     """Extract the total size from a 'Content-Range: bytes X-Y/TOTAL' header."""
-    match = re.search(r"/\s*(\d+)\s*$", header_value or "")
-    return int(match.group(1)) if match else None
+    match = re.search(r"/\s*(\d+|\*)\s*$", (header_value or "").strip())
+    if not match:
+        return None
+    val = match.group(1)
+    return int(val) if val.isdigit() else None
 
 
-def download_with_progress(direct_url, filepath, max_retries=DEFAULT_MAX_RETRIES,
-                           retry_delay=DEFAULT_RETRY_DELAY, session=None,
-                           prefix="", position=0, leave=True):
+def download_with_progress(direct_url, filepath, *, session=None, referer=None,
+                           page_title=None, max_retries=DEFAULT_MAX_RETRIES,
+                           retry_delay=DEFAULT_RETRY_DELAY, prefix="",
+                           position=0, leave=True, url_resolver=None, path_ref=None):
     """
     Stream-download a file from *direct_url* to *filepath* while displaying
     a tqdm progress bar showing size, speed, and ETA.
 
     The transfer is written to ``<filepath>.part`` and is resumed with an HTTP
-    Range request whenever the connection drops, so a network disruption costs
-    only the bytes in flight rather than the whole file.  The partial file is
-    kept on failure so that a later run can continue from the same offset.
+    Range request whenever the connection drops.
 
-    *position* is the terminal row this download's progress bar draws on, so
-    that concurrent workers do not overwrite each other's bars.
+    If the direct link expires (HTTP 403/410), *url_resolver* is called
+    (when provided) to obtain a fresh direct URL and the download resumes.
 
-    Returns True only when the complete file has been written and its size
-    matches the size advertised by the server.
+    Returns (success: bool, final_path: str|None, error: str|None).
     """
-    session = session or get_session()
-
+    session = session or get_stream_session()
     part_path = filepath + ".part"
     filename = os.path.basename(filepath)
 
@@ -432,39 +576,42 @@ def download_with_progress(direct_url, filepath, max_retries=DEFAULT_MAX_RETRIES
     progress = None
     attempt = 0
     total_attempts = 0
-    # Hard ceiling so a server that dribbles a few bytes and dies cannot loop forever.
     max_total_attempts = max(100, max_retries * 20)
     completed = False
+    current_url = direct_url
+    last_error = None
+    final_path = filepath
 
     try:
         while True:
             if _shutdown.is_set():
+                last_error = "cancelled"
                 say("[-] Cancelled.")
                 break
 
             total_attempts += 1
             if total_attempts > max_total_attempts:
-                say(f"[-] Giving up: reached the ceiling of {max_total_attempts} "
-                    f"download attempts for this file.")
+                last_error = f"reached retry ceiling ({max_total_attempts})"
+                say(f"[-] Giving up: {last_error}.")
                 break
 
             headers = {}
+            if referer:
+                headers["Referer"] = referer
             if downloaded > 0:
                 headers["Range"] = f"bytes={downloaded}-"
-            resume_requested = bool(headers)
+            resume_requested = "Range" in headers
             bytes_before = downloaded
 
             try:
-                # The response is closed on every path, so a retry never leaks a
-                # connection back into the shared session's pool.
                 with session.get(
-                    direct_url,
+                    current_url,
                     stream=True,
                     timeout=(CONNECT_TIMEOUT, READ_TIMEOUT),
                     headers=headers,
                     allow_redirects=True,
                 ) as resp:
-                    # 416: the requested range is past the end of the resource.
+                    # 416: range past end - likely already complete
                     if resp.status_code == 416:
                         if expected_total is not None and downloaded >= expected_total:
                             completed = True
@@ -475,25 +622,54 @@ def download_with_progress(direct_url, filepath, max_retries=DEFAULT_MAX_RETRIES
                             os.remove(part_path)
                         continue
 
+                    # Expired direct link -> refresh
+                    if resp.status_code in (403, 410):
+                        raise DirectLinkExpired(f"HTTP {resp.status_code}")
+
                     if resp.status_code in RETRY_STATUS:
                         raise requests.exceptions.HTTPError(
                             f"HTTP {resp.status_code} from server", response=resp
                         )
                     resp.raise_for_status()
 
+                    # Determine/refresh filename on first successful response
+                    if progress is None:
+                        chosen_name = pick_download_filename(
+                            resp,
+                            page_title=page_title,
+                            direct_url=current_url,
+                            fallback=filename,
+                        )
+                        # Keep explicit .part name stable for resume; only adjust final name
+                        if chosen_name and chosen_name != filename:
+                            new_final = reserve_path(os.path.join(os.path.dirname(filepath), chosen_name))
+                            # release old reservation and switch
+                            release_path(filepath)
+                            filepath = new_final
+                            final_path = filepath
+                            part_path = filepath + ".part"
+                            filename = os.path.basename(filepath)
+                            if path_ref is not None:
+                                path_ref["path"] = filepath
+                            say(f"[*] Using filename: {filename}")
+
                     if resume_requested and resp.status_code != 206:
-                        # Server ignored the Range header and restarted the body.
+                        # Server ignored Range and restarted body.
                         say("[!] Server ignored the resume request; restarting from the beginning.")
                         downloaded = 0
                         mode = "wb"
                     else:
                         mode = "ab" if downloaded > 0 else "wb"
 
-                    # Determine the expected final size.
+                    # Determine expected final size.
                     content_length = resp.headers.get("content-length")
                     if content_length is not None:
                         try:
-                            expected_total = downloaded + int(content_length)
+                            if resp.status_code == 206:
+                                # content-length is remaining bytes
+                                expected_total = downloaded + int(content_length)
+                            else:
+                                expected_total = int(content_length)
                         except ValueError:
                             pass
                     range_total = _parse_content_range_total(resp.headers.get("content-range"))
@@ -514,17 +690,17 @@ def download_with_progress(direct_url, filepath, max_retries=DEFAULT_MAX_RETRIES
                             bar_format="{l_bar}{bar}| {n_fmt}/{total_fmt} [{rate_fmt}, {elapsed}<{remaining}]",
                         )
                     else:
-                        # Re-sync the bar with the real offset after a retry.
                         progress.total = expected_total if expected_total else None
                         progress.n = downloaded
                         progress.refresh()
 
                     with open(part_path, mode) as f:
                         for chunk in resp.iter_content(chunk_size=CHUNK_SIZE):
-                            if chunk:
-                                f.write(chunk)
-                                downloaded += len(chunk)
-                                progress.update(len(chunk))
+                            if not chunk:
+                                continue
+                            f.write(chunk)
+                            downloaded += len(chunk)
+                            progress.update(len(chunk))
 
                 if expected_total is None or downloaded >= expected_total:
                     completed = True
@@ -534,13 +710,37 @@ def download_with_progress(direct_url, filepath, max_retries=DEFAULT_MAX_RETRIES
                     f"connection closed after {downloaded:,} of {expected_total:,} bytes"
                 )
 
+            except DirectLinkExpired as e:
+                last_error = str(e)
+                if not url_resolver:
+                    say(f"[-] Direct link expired ({e}) and no resolver is available.")
+                    break
+                attempt += 1
+                if attempt > max_retries:
+                    say(f"[-] Direct link expired and retries exhausted: {e}")
+                    break
+                delay = backoff_delay(attempt, retry_delay)
+                say(f"[!] Direct link expired ({e}); refreshing link in {delay:.1f}s "
+                    f"(attempt {attempt}/{max_retries})")
+                _shutdown.wait(delay)
+                try:
+                    fresh = url_resolver()
+                except Exception as re_err:
+                    last_error = f"refresh failed: {re_err}"
+                    say(f"[-] Failed to refresh direct link: {re_err}")
+                    continue
+                if not fresh:
+                    last_error = "refresh returned no link"
+                    say("[-] Failed to refresh direct link: no URL returned.")
+                    continue
+                current_url = fresh
+                say("[*] Got refreshed direct link; resuming.")
+                continue
+
             except Exception as e:
+                last_error = str(e)
                 # A meaningful number of bytes gained since the last failure means
-                # real progress, so the backoff series restarts instead of
-                # exhausting the retry budget on a long download that hits
-                # occasional blips.  Requiring at least one full chunk stops a
-                # server that dribbles a few bytes per attempt from resetting the
-                # budget forever; max_total_attempts bounds the rest.
+                # real progress, so the backoff series restarts.
                 if downloaded - bytes_before >= CHUNK_SIZE:
                     attempt = 1
                 else:
@@ -565,34 +765,239 @@ def download_with_progress(direct_url, filepath, max_retries=DEFAULT_MAX_RETRIES
                 say(f"[*] Partial file kept for a future resume: {part_path}")
             else:
                 os.remove(part_path)
-        return False
+        return False, None, last_error or "download incomplete"
 
     actual_size = os.path.getsize(part_path)
     if expected_total is not None and actual_size != expected_total:
         say(f"[-] Size mismatch: got {actual_size:,} bytes, expected {expected_total:,}.")
         say(f"[*] Partial file kept for a future resume: {part_path}")
-        return False
+        return False, part_path, f"size mismatch: got {actual_size} expected {expected_total}"
 
-    os.replace(part_path, filepath)
-    return True
+    os.replace(part_path, final_path)
+    return True, final_path, None
+
+
+# ---------------------------------------------------------------------------
+# MediaFire page resolution (Playwright)
+# ---------------------------------------------------------------------------
+
+def _extract_download_href(page):
+    """Return the download href from the page, or None."""
+    try:
+        href = page.evaluate(
+            """() => {
+                const selectors = [
+                    'a#downloadButton',
+                    'a.download_link[data-scrambled-url]',
+                    'a.download_link',
+                    'a[href*="download"][id*="download"]',
+                ];
+                for (const sel of selectors) {
+                    const a = document.querySelector(sel);
+                    if (!a) continue;
+                    const h = (a.getAttribute('href') || '').trim();
+                    if (!h) continue;
+                    const low = h.toLowerCase();
+                    if (low.startsWith('javascript:') || low === '#') continue;
+                    if (low.startsWith('http://') || low.startsWith('https://')) return h;
+                }
+                // Fallback: any visible anchor with download-looking href
+                const anchors = Array.from(document.querySelectorAll('a[href]'));
+                for (const a of anchors) {
+                    const h = (a.getAttribute('href') || '').trim();
+                    const low = h.toLowerCase();
+                    if (!low.startsWith('http')) continue;
+                    if (low.includes('mediafire.com') && !low.includes('/file/')) continue;
+                    const text = (a.textContent || '').toLowerCase();
+                    const id = (a.id || '').toLowerCase();
+                    if (id.includes('download') || text.includes('download') || low.includes('download')) {
+                        const rect = a.getBoundingClientRect();
+                        if (rect && rect.width > 0 && rect.height > 0) return h;
+                    }
+                }
+                return null;
+            }"""
+        )
+    except Exception:
+        return None
+    if not href:
+        return None
+    href = str(href).strip()
+    if href.lower().startswith("javascript:") or href == "#":
+        return None
+    return href
+
+
+def _page_debug_title(page):
+    try:
+        return page.title() or ""
+    except Exception:
+        return ""
+
+
+def resolve_mediafire_direct(url, *, headless=True, max_retries=DEFAULT_MAX_RETRIES,
+                             retry_delay=DEFAULT_RETRY_DELAY, cf_wait=DEFAULT_CF_WAIT,
+                             prefix=""):
+    """
+    Open a MediaFire file page and extract the direct download URL.
+
+    Returns dict: {"direct_url": str, "title": str, "page_url": str}
+    Raises RuntimeError on failure.
+    """
+    def say(msg):
+        log(f"{prefix}{msg}")
+
+    last_error = None
+    attempts = max(1, max_retries + 1)
+    modes = [headless]
+    # If headless run gets stuck on CF, try headful once as fallback.
+    if headless:
+        modes.append(False)
+
+    for mode in modes:
+        mode_name = "headless" if mode else "headful"
+        for attempt in range(1, attempts + 1):
+            if _shutdown.is_set():
+                raise RuntimeError("cancelled")
+
+            browser = None
+            context = None
+            try:
+                with sync_playwright() as p:
+                    browser = p.chromium.launch(
+                        headless=mode,
+                        args=["--disable-blink-features=AutomationControlled", "--no-sandbox"],
+                    )
+                    context = browser.new_context(
+                        accept_downloads=False,
+                        user_agent=(
+                            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+                            "AppleWebKit/537.36 (KHTML, like Gecko) "
+                            "Chrome/120.0.0.0 Safari/537.36"
+                        ),
+                        viewport={"width": 1280, "height": 900},
+                        locale="en-US",
+                    )
+                    page = context.new_page()
+                    page.set_default_timeout(45000)
+
+                    say(f"[*] Loading MediaFire page ({mode_name}, attempt {attempt}/{attempts}): {url}")
+                    try:
+                        page.goto(url, wait_until="domcontentloaded", timeout=60000)
+                    except Exception as e:
+                        # Sometimes domcontentloaded times out but page is usable; continue.
+                        say(f"[!] goto warning: {e}")
+
+                    # Give the page a moment to settle / start CF challenge.
+                    try:
+                        page.wait_for_timeout(1500)
+                    except Exception:
+                        pass
+
+                    deadline = time.time() + cf_wait
+                    href = None
+                    title = ""
+                    cf_seen = False
+                    last_title_log = 0.0
+
+                    while time.time() < deadline:
+                        if _shutdown.is_set():
+                            raise RuntimeError("cancelled")
+                        title = _page_debug_title(page) or title
+                        if is_cloudflare_title(title):
+                            cf_seen = True
+                            now = time.time()
+                            if now - last_title_log > 10:
+                                say(f"[*] Cloudflare challenge detected (title: {title!r}), waiting...")
+                                last_title_log = now
+                        href = _extract_download_href(page)
+                        if href:
+                            break
+                        try:
+                            page.wait_for_timeout(2000)
+                        except Exception:
+                            time.sleep(2)
+
+                    title = _page_debug_title(page) or title
+
+                    # One extra attempt: sometimes button exists but not "visible" in our JS check;
+                    # try raw href attribute.
+                    if not href:
+                        try:
+                            href = page.evaluate(
+                                """() => {
+                                    const a = document.querySelector('a#downloadButton');
+                                    if (!a) return null;
+                                    return a.getAttribute('href') || a.href || null;
+                                }"""
+                            )
+                        except Exception:
+                            href = None
+                        if href:
+                            href = str(href).strip()
+                            low = href.lower()
+                            if low.startswith('javascript:') or low == '#':
+                                href = None
+
+                    if href:
+                        say(f"[+] Resolved direct link (title: {title})")
+                        return {"direct_url": href, "title": title, "page_url": url}
+
+                    last_error = f"no download link found (title: {title!r})"
+                    if cf_seen:
+                        last_error += " - Cloudflare challenge did not clear"
+                    say(f"[-] {last_error}")
+
+                    # Save debug screenshot only on last attempt of last mode
+                    if attempt == attempts and mode == modes[-1]:
+                        try:
+                            shot_dir = os.environ.get("TMPDIR") or os.getcwd()
+                            shot = os.path.join(shot_dir, f"mediafire_debug_{threading.get_ident()}.png")
+                            page.screenshot(path=shot, full_page=True)
+                            say(f"[*] Saved debug screenshot: {shot}")
+                        except Exception:
+                            pass
+            except RuntimeError:
+                raise
+            except Exception as e:
+                last_error = str(e)
+                say(f"[-] Resolver error ({mode_name} attempt {attempt}/{attempts}): {e}")
+            finally:
+                try:
+                    if context:
+                        context.close()
+                except Exception:
+                    pass
+                try:
+                    if browser:
+                        browser.close()
+                except Exception:
+                    pass
+
+            if attempt < attempts:
+                delay = backoff_delay(attempt, retry_delay)
+                say(f"[*] Retrying page resolve in {delay:.1f}s...")
+                _shutdown.wait(delay)
+
+        # If we were headless and saw CF, the loop will continue to headful mode.
+
+    raise RuntimeError(last_error or "failed to resolve MediaFire direct link")
 
 
 # ---------------------------------------------------------------------------
 # Core download logic (single file)
 # ---------------------------------------------------------------------------
 
-def download_file(url, output_dir, headless=True, max_retries=DEFAULT_MAX_RETRIES,
-                  retry_delay=DEFAULT_RETRY_DELAY, session=None,
-                  prefix="", position=0, leave=True):
+def download_file(url, output_dir, *, headless=True, max_retries=DEFAULT_MAX_RETRIES,
+                  retry_delay=DEFAULT_RETRY_DELAY, cf_wait=DEFAULT_CF_WAIT,
+                  session=None, prefix="", position=0, leave=True):
     """
     Download a single MediaFire file.
-    1. Use Playwright to navigate to the MediaFire page and locate the
-       download button / extract the direct download link.
-    2. Stream-download the file using requests + tqdm for a progress bar,
-       retrying and resuming on network disruption.
+    1. Resolve the direct download URL from the MediaFire page (Playwright).
+       Primary path is extracting a#downloadButton href (no click needed).
+    2. Stream-download via HTTP with progress, retries, resume, and link refresh.
 
-    Safe to call from a worker thread: each call drives its own Playwright
-    instance and browser, and uses its thread's own HTTP session.
+    Safe to call from a worker thread.
     """
     def say(message):
         log(f"{prefix}{message}")
@@ -607,156 +1012,63 @@ def download_file(url, output_dir, headless=True, max_retries=DEFAULT_MAX_RETRIE
         say("[-] Cancelled before start.")
         return False
 
-    with sync_playwright() as p:
-        browser = p.chromium.launch(
+    try:
+        resolved = resolve_mediafire_direct(
+            url,
             headless=headless,
-            args=["--disable-web-security", "--no-sandbox"],
+            max_retries=max_retries,
+            retry_delay=retry_delay,
+            cf_wait=cf_wait,
+            prefix=prefix,
         )
+    except Exception as e:
+        say(f"[-] Could not resolve direct link: {e}")
+        return False
 
-        user_agent = (
-            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
-            "AppleWebKit/537.36 (KHTML, like Gecko) "
-            "Chrome/120.0.0.0 Safari/537.36"
+    direct_url = resolved["direct_url"]
+    page_title = resolved.get("title") or ""
+
+    # Pick a provisional filename; may be refined from Content-Disposition later.
+    provisional = filename_from_title(page_title) or filename_from_url(direct_url) or "download.bin"
+    filepath = reserve_path(os.path.join(output_dir, provisional))
+    path_ref = {"path": filepath}  # mutable so download_with_progress can update on rename
+
+    def url_resolver():
+        r = resolve_mediafire_direct(
+            url,
+            headless=headless,
+            max_retries=max(1, min(2, max_retries)),
+            retry_delay=retry_delay,
+            cf_wait=cf_wait,
+            prefix=prefix,
         )
-        context = browser.new_context(
-            accept_downloads=True,
-            user_agent=user_agent,
-            viewport={"width": 1280, "height": 800},
+        return r.get("direct_url")
+
+    try:
+        success, final_path, err = download_with_progress(
+            direct_url,
+            filepath,
+            session=session,
+            referer=url,
+            page_title=page_title,
+            max_retries=max_retries,
+            retry_delay=retry_delay,
+            prefix=prefix,
+            position=position,
+            leave=leave,
+            url_resolver=url_resolver,
+            path_ref=path_ref,
         )
+    finally:
+        release_path(path_ref.get("path", filepath))
 
-        page = context.new_page()
-        page.set_default_timeout(45000)
+    if success and final_path and os.path.exists(final_path) and os.path.getsize(final_path) > 0:
+        size_mb = os.path.getsize(final_path) / (1024 * 1024)
+        say(f"[+] Success! Saved to: {final_path} ({size_mb:.2f} MB)")
+        return True
 
-        try:
-            say(f"[*] Loading MediaFire page: {url}")
-            for attempt in range(1, max_retries + 2):
-                try:
-                    page.goto(url, wait_until="domcontentloaded")
-                    break
-                except Exception as e:
-                    if attempt > max_retries:
-                        say(f"[-] Could not load the page after {max_retries} retries: {e}")
-                        return False
-                    delay = backoff_delay(attempt, retry_delay)
-                    say(f"[!] Page load failed ({e}); retrying in {delay:.1f}s "
-                        f"(attempt {attempt}/{max_retries})")
-                    _shutdown.wait(delay)
-
-            page.wait_for_timeout(3000)
-
-            title = page.title()
-            say(f"[*] Page title: {title}")
-
-            # Wait for the download button to appear
-            say("[*] Waiting for download button to render on page...")
-            try:
-                page.wait_for_selector(
-                    "a#downloadButton, a.download_link, .downloadButton",
-                    state="visible",
-                    timeout=15000,
-                )
-            except Exception:
-                say("[*] Timeout waiting for specific download button. Trying fallback...")
-
-            # Robust selector strategies for the main MediaFire download button
-            selectors = [
-                "a#downloadButton",
-                "a.download_link",
-                "a[href*='download']",
-                "a:has-text('Download')",
-                ".downloadButton",
-            ]
-
-            download_btn = None
-            for selector in selectors:
-                try:
-                    locator = page.locator(selector)
-                    if locator.count() > 0:
-                        for i in range(locator.count()):
-                            item = locator.nth(i)
-                            if item.is_visible() and item.is_enabled():
-                                download_btn = item
-                                say(f"[+] Found download element with selector: '{selector}'")
-                                break
-                    if download_btn:
-                        break
-                except Exception:
-                    continue
-
-            if not download_btn:
-                # Last-resort: scan all <a> tags for anything with "download"
-                say("[-] Specific download button not found. Searching all links...")
-                links = page.locator("a")
-                for i in range(links.count()):
-                    link = links.nth(i)
-                    href = link.get_attribute("href") or ""
-                    text = link.text_content() or ""
-                    if "download" in href.lower() or "download" in text.lower():
-                        if link.is_visible():
-                            download_btn = link
-                            say(f"[+] Found fallback link: text='{text.strip()}', href='{href}'")
-                            break
-
-            if not download_btn:
-                say("[-] Error: Could not locate the download button on the page.")
-                screenshot_path = os.path.join(
-                    output_dir, f"error_screenshot_{threading.get_ident()}.png")
-                page.screenshot(path=screenshot_path)
-                say(f"[*] Saved debug screenshot to: {screenshot_path}")
-                return False
-
-            download_btn.scroll_into_view_if_needed()
-
-            # ---------------------------------------------------------------
-            # Strategy: Click the button and intercept the Playwright download
-            # to get the direct URL, then download via requests for progress.
-            # ---------------------------------------------------------------
-            say("[*] Triggering download click...")
-            with page.expect_download(timeout=60000) as download_info:
-                download_btn.click()
-
-            download = download_info.value
-            direct_url = download.url
-            filename = download.suggested_filename
-            filepath = reserve_path(os.path.join(output_dir, filename))
-            reserved = filepath
-
-            # Cancel Playwright's own download - we'll use requests instead
-            download.cancel()
-
-            say(f"[+] Captured direct download URL for: {filename}")
-
-            try:
-                success = download_with_progress(
-                    direct_url,
-                    filepath,
-                    max_retries=max_retries,
-                    retry_delay=retry_delay,
-                    session=session,
-                    prefix=prefix,
-                    position=position,
-                    leave=leave,
-                )
-            finally:
-                release_path(reserved)
-
-            if success and os.path.exists(filepath) and os.path.getsize(filepath) > 0:
-                size_mb = os.path.getsize(filepath) / (1024 * 1024)
-                say(f"[+] Success! Saved to: {filepath} ({size_mb:.2f} MB)")
-                return True
-            else:
-                say("[-] Error: Download failed or file is empty.")
-                return False
-
-        except PlaywrightTimeoutError:
-            say("[-] Timeout occurred while waiting for the page or download.")
-            return False
-        except Exception as e:
-            say(f"[-] An unexpected error occurred: {e}")
-            return False
-        finally:
-            context.close()
-            browser.close()
+    say(f"[-] Error: Download failed. {err or ''}".rstrip())
+    return False
 
 
 # ---------------------------------------------------------------------------
@@ -780,6 +1092,7 @@ def _run_download_task(index, total, file_url, output_dir, slots, args, concurre
             headless=not args.headful,
             max_retries=args.retries,
             retry_delay=args.retry_delay,
+            cf_wait=args.cf_wait,
             prefix=prefix,
             # With a single worker keep the classic single bar on row 0 and
             # leave it on screen; with several, each worker owns a row and
@@ -868,6 +1181,12 @@ def main():
         default=DEFAULT_RETRY_DELAY,
         help=f"Initial backoff in seconds, doubled per consecutive failure (default: {DEFAULT_RETRY_DELAY})",
     )
+    parser.add_argument(
+        "--cf-wait",
+        type=int,
+        default=DEFAULT_CF_WAIT,
+        help=f"Seconds to wait for Cloudflare challenge to clear per attempt (default: {DEFAULT_CF_WAIT})",
+    )
 
     args = parser.parse_args()
 
@@ -879,6 +1198,9 @@ def main():
         sys.exit(1)
     if args.jobs < 1:
         log("[-] Error: --jobs must be at least 1.")
+        sys.exit(1)
+    if args.cf_wait < 5:
+        log("[-] Error: --cf-wait must be at least 5 seconds.")
         sys.exit(1)
 
     # Collate URLs
@@ -917,6 +1239,10 @@ def main():
     # Expand folder URLs into individual file URLs
     log(f"[*] Resolving {len(urls)} input URL(s)...")
     log(f"[*] Network retries: {args.retries} (initial backoff {args.retry_delay:.1f}s)")
+    if HAS_CURL_CFFI:
+        log("[*] HTTP client: curl_cffi (browser impersonation enabled)")
+    else:
+        log("[*] HTTP client: requests (curl_cffi not available)")
     expanded_urls, enumeration_errors = expand_folder_urls(
         urls,
         session=get_session(),
